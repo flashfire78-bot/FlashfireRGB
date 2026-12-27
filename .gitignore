@@ -12,3 +12,4 @@ backend-config/
 *.log
 *.tmp
 .vs/
+dist/

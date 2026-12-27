@@ -12,8 +12,11 @@ internal readonly record struct Rgb(byte R, byte G, byte B)
     public Rgb Scale(int pct) => new((byte)((R*pct+50)/100),(byte)((G*pct+50)/100),(byte)((B*pct+50)/100));
 }
 internal sealed record Mode(string Name,int Value,uint Flags,uint SpeedMin,uint SpeedMax,uint BrightMin,uint BrightMax,uint ColorsMin,uint ColorsMax,uint Speed,uint Bright,uint Direction,uint ColorMode,uint[] Colors);
-internal sealed record Zone(string Name,int Count,int Offset);
-internal sealed record Device(uint Id,int Type,string Name,string Vendor,string Key,int Active,Mode[] Modes,Zone[] Zones,string[] Leds,Rgb[] Colors)
+internal sealed record Zone(string Name,int Count,int Offset,uint Min=0,uint Max=0,uint Flags=0)
+{
+    public bool CanResize => (Flags&2)!=0 && Max>Min && Max<=ushort.MaxValue;
+}
+internal sealed record Device(uint Id,int Type,string Name,string Vendor,string Key,int Active,Mode[] Modes,Zone[] Zones,string[] Leds,Rgb[] Colors,string HardwareKey="")
 {
     public int Direct => Array.FindIndex(Modes,m=>m.Name.Equals("Direct",StringComparison.OrdinalIgnoreCase) && (m.Flags&32)!=0);
     public int Static => Array.FindIndex(Modes,m=>(m.Name.Equals("Static",StringComparison.OrdinalIgnoreCase)||m.Name.Equals("Solid",StringComparison.OrdinalIgnoreCase)||m.Name.Equals("Fixed",StringComparison.OrdinalIgnoreCase)) && (m.Flags&96)!=0);
@@ -21,6 +24,7 @@ internal sealed record Device(uint Id,int Type,string Name,string Vendor,string 
     public bool CanColor => ColorModeIndex>=0 && Colors.Length==Leds.Length && Colors.Length>0;
     public bool PerLed => CanColor && (Modes[ColorModeIndex].Flags&32)!=0;
     public bool CanZone => PerLed && Zones.Sum(z=>z.Count)==Leds.Length;
+    public uint MaxZoneSize(int index)=>Name.Equals("ASUS TUF GAMING X570-PLUS (WI-FI)",StringComparison.OrdinalIgnoreCase)&&Zones[index].Name.Contains("Addressable RGB",StringComparison.OrdinalIgnoreCase)?Math.Min(120u,Zones[index].Max):Zones[index].Max;
     public override string ToString()=>Name+"  |  "+Leds.Length+" LEDs  |  "+Key[..Math.Min(6,Key.Length)];
 }
 internal sealed record ApplyRequest(string Key,int? Zone,Rgb Color,int Brightness);
@@ -56,9 +60,9 @@ internal sealed class Protocol : IDisposable
     internal static Device Parse(uint id,byte[] payload)
     {
         using var ms=new MemoryStream(payload,false);using var r=new BinaryReader(ms);if(r.ReadUInt32()!=payload.Length)throw new InvalidDataException("Controller data size differs.");int type=r.ReadInt32();string name=ReadString(r),vendor=ReadString(r);_ = ReadString(r);_=ReadString(r);string serial=ReadString(r),location=ReadString(r);int modeCount=r.ReadUInt16(),active=r.ReadInt32();if(modeCount>1024)throw new InvalidDataException("Too many modes.");Mode[] modes=new Mode[modeCount];for(int i=0;i<modeCount;i++)modes[i]=ReadMode(r);
-        int zoneCount=r.ReadUInt16();if(zoneCount>4096)throw new InvalidDataException("Too many zones.");var zones=new Zone[zoneCount];int offset=0;for(int i=0;i<zoneCount;i++){string zone=ReadString(r);_=r.ReadInt32();_=r.ReadUInt32();_=r.ReadUInt32();uint count=r.ReadUInt32();if(count>ushort.MaxValue)throw new InvalidDataException("Invalid LED count.");Skip(r,r.ReadUInt16());int segments=r.ReadUInt16();for(int s=0;s<segments;s++){_=ReadString(r);Skip(r,12);}Skip(r,4);zones[i]=new Zone(zone,(int)count,offset);offset=checked(offset+(int)count);}
+        int zoneCount=r.ReadUInt16();if(zoneCount>4096)throw new InvalidDataException("Too many zones.");var zones=new Zone[zoneCount];int offset=0;for(int i=0;i<zoneCount;i++){string zone=ReadString(r);_=r.ReadInt32();uint min=r.ReadUInt32();uint max=r.ReadUInt32();uint count=r.ReadUInt32();if(count>ushort.MaxValue)throw new InvalidDataException("Invalid LED count.");Skip(r,r.ReadUInt16());int segments=r.ReadUInt16();for(int s=0;s<segments;s++){_=ReadString(r);Skip(r,12);}uint flags=r.ReadUInt32();zones[i]=new Zone(zone,(int)count,offset,min,max,flags);offset=checked(offset+(int)count);}
         int ledCount=r.ReadUInt16();var leds=new string[ledCount];for(int i=0;i<ledCount;i++){leds[i]=ReadString(r);Skip(r,4);}var colors=ReadColors(r).Select(Rgb.From).ToArray();int displayCount=r.ReadUInt16();for(int i=0;i<displayCount;i++){var display=ReadString(r);if(i<leds.Length&&!string.IsNullOrWhiteSpace(display))leds[i]=display;}Skip(r,4);if(ms.Position!=ms.Length)throw new InvalidDataException("Unknown controller format.");
-        string identity=System.Text.Json.JsonSerializer.Serialize(new{type,name,vendor,serial,location,zones,leds});string key=Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(identity)));return new Device(id,type,name,vendor,key,active,modes,zones,leds,colors);
+        string identity=System.Text.Json.JsonSerializer.Serialize(new{type,name,vendor,serial,location,zones,leds});string key=Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(identity)));string hw=Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(System.Text.Json.JsonSerializer.Serialize(new{type,name,vendor,serial,location}))));return new Device(id,type,name,vendor,key,active,modes,zones,leds,colors,hw);
     }
     public Device[] List()
     {
@@ -76,6 +80,18 @@ internal sealed class Protocol : IDisposable
     {
         var current=List();var plan=new List<(Device Device,ApplyRequest Request)>();var results=new List<ApplyResult>();foreach(var request in requests){if(request.Brightness<0||request.Brightness>100)throw new ArgumentOutOfRangeException(nameof(requests));var matches=current.Where(d=>d.Key==request.Key).ToArray();if(matches.Length!=1)throw new InvalidOperationException("A device was disconnected, changed or ambiguous; refresh before applying any changes.");var d=matches[0];if(!d.CanColor){results.Add(new(d.Name,false,"Device does not advertise a supported Direct/Static color mode."));continue;}if(request.Zone is int z&&(!d.CanZone||z<0||z>=d.Zones.Length||d.Zones[z].Count==0)){results.Add(new(d.Name,false,"Zone cannot be addressed safely; use whole-device mode or configure its LED count in OpenRGB."));continue;}plan.Add((d,request));}
         if(plan.Select(x=>x.Device.Key).Distinct().Count()!=plan.Count)throw new InvalidOperationException("Duplicate target.");foreach(var (d,q) in plan){var color=q.Color.Scale(q.Brightness);var mode=d.Modes[d.ColorModeIndex];if(d.PerLed){var next=(Rgb[])d.Colors.Clone();if(q.Zone is int z){var zone=d.Zones[z];Array.Fill(next,color,zone.Offset,zone.Count);}else Array.Fill(next,color);if(d.Active!=d.ColorModeIndex||mode.ColorMode!=1)Send(d.Id,1101,ModePacket(d.ColorModeIndex,mode,1,mode.Colors));Send(d.Id,1050,ColorsPacket(next));}else{int n=(int)Math.Clamp((uint)Math.Max(1,mode.Colors.Length),mode.ColorsMin,mode.ColorsMax);if(n<1||n>ushort.MaxValue){results.Add(new(d.Name,false,"Unsupported static color count."));continue;}Send(d.Id,1101,ModePacket(d.ColorModeIndex,mode,2,Enumerable.Repeat(color.Packed,n).ToArray()));}results.Add(new(d.Name,true,"Color command sent (device readback is not a physical confirmation)."));}return results.ToArray();
+    }
+    public void ResizeZone(string key,int index,int count)
+    {
+        var matches=List().Where(d=>d.Key==key).ToArray();
+        if(matches.Length!=1)throw new InvalidOperationException("Controller identity missing or ambiguous; refresh first.");
+        var d=matches[0];
+        if(index<0||index>=d.Zones.Length)throw new ArgumentOutOfRangeException(nameof(index));
+        var z=d.Zones[index];
+        if(!z.CanResize||count<0||(uint)count<z.Min||(uint)count>d.MaxZoneSize(index))throw new InvalidOperationException("Zone size is not supported by the controller.");
+        if(count==z.Count)return;
+        var payload=new byte[8];BinaryPrimitives.WriteInt32LittleEndian(payload,index);BinaryPrimitives.WriteInt32LittleEndian(payload.AsSpan(4),count);
+        Send(d.Id,1000,payload);
     }
     public void Dispose(){stream.Dispose();tcp.Dispose();}
 }
