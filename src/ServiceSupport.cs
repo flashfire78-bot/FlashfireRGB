@@ -108,13 +108,16 @@ internal static class ServiceSupport
         foreach(var f in files){var src=SafeChild(Path.Combine(home,"backend","OpenRGB Windows 64-bit"),f.Key);var dst=SafeChild(Path.Combine(root,"backend","OpenRGB Windows 64-bit"),f.Key);CopyFile(src,dst);if(Hash(dst)!=f.Value)throw new IOException("Backend copy verification failed.");}
         CopyFile(Path.Combine(home,"config","backend-manifest.json"),Path.Combine(root,"config","backend-manifest.json"));
         var config=Path.Combine(home,"config","tested-detectors.json");if(!File.Exists(config))throw new IOException("Package detector profile missing.");
-        using(var j=JsonDocument.Parse(File.ReadAllText(config))){
-            var values=j.RootElement.GetProperty("Detectors").GetProperty("detectors");
-            if(values.EnumerateObject().Any(x=>x.Value.ValueKind is not (JsonValueKind.True or JsonValueKind.False)))throw new InvalidDataException("Only Boolean detector values may be installed.");
-            var data=values.EnumerateObject().ToDictionary(x=>x.Name,x=>x.Value.GetBoolean(),StringComparer.Ordinal);
-            Directory.CreateDirectory(Path.Combine(root,"backend-config"));
-            File.WriteAllText(Path.Combine(root,"backend-config","OpenRGB.json"),JsonSerializer.Serialize(new{Detectors=new{detectors=data}},new JsonSerializerOptions{WriteIndented=true}));
+        var portable=Path.Combine(home,"backend-config","OpenRGB.json");
+        string? choices=null;
+        if(File.Exists(portable))
+        {
+            VerifyNoReparse(portable,home);
+            if(new FileInfo(portable).Length>1024*1024)throw new InvalidDataException("Portable detector profile too large.");
+            choices=File.ReadAllText(portable);
         }
+        Directory.CreateDirectory(Path.Combine(root,"backend-config"));
+        File.WriteAllText(Path.Combine(root,"backend-config","OpenRGB.json"),DetectorProfile.Build(File.ReadAllText(config),choices));
         var previous=Path.Combine(home,"backend-config","lighting.json");
         if(File.Exists(previous))LightingState.Load(previous).Save(Path.Combine(root,"backend-config","lighting.json"));
         bool registered=false;

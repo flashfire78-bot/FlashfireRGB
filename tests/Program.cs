@@ -69,6 +69,14 @@ static class Tests
         Check(directBoot.Length==2&&BitConverter.ToUInt32(directBoot[1].Data,6)==new Rgb(100,50,25).Packed&&BitConverter.ToUInt32(directBoot[1].Data,6+3*4)==new Rgb(10,20,30).Packed,"startup zone override preserves whole color outside selected zone");
         var cancelReplay=StartupRestore.Run(boot,()=>throw new Exception("must not connect"),()=>true,CancellationToken.None,0);Check(cancelReplay.Cancelled&&cancelReplay.ColorsSent==0,"competing controller stops startup before connection");
         var emptyReplay=StartupRestore.Run(new LightingState(),()=>throw new Exception("must not connect"),()=>false,CancellationToken.None,0);Check(emptyReplay.ColorsSent==0&&emptyReplay.ZonesRequested==0,"no saved assignment does not connect or write");
+        const string packagedProfile="""{"Detectors":{"detectors":{"Corsair Lighting Node Pro":true,"Corsair Lighting Node Core":true,"Untested":false}}}""";
+        static Dictionary<string,bool> Choices(string value){using var doc=System.Text.Json.JsonDocument.Parse(value);return doc.RootElement.GetProperty("Detectors").GetProperty("detectors").EnumerateObject().ToDictionary(x=>x.Name,x=>x.Value.GetBoolean(),StringComparer.Ordinal);}
+        var defaults=Choices(DetectorProfile.Build(packagedProfile,null));Check(defaults["Corsair Lighting Node Pro"]&&defaults["Corsair Lighting Node Core"]&&!defaults["Untested"],"service default enables verified Node Pro and Core only");
+        var migrated=Choices(DetectorProfile.Build(packagedProfile,"""{"Detectors":{"detectors":{"Corsair Lighting Node Pro":true,"Corsair Lighting Node Core":false,"Untested":true,"Unknown":true}},"Server":{"host":"0.0.0.0"}}"""));
+        Check(migrated["Corsair Lighting Node Pro"]&&!migrated["Corsair Lighting Node Core"]&&!migrated["Untested"]&&!migrated.ContainsKey("Unknown"),"service migrates tested portable choices without enabling untested or unknown detectors");
+        Check(!DetectorProfile.Build(packagedProfile,"""{"Detectors":{"detectors":{}},"Server":{"host":"0.0.0.0"}}""").Contains("Server"),"service never imports portable server settings");
+        Throws<InvalidDataException>(()=>DetectorProfile.Build(packagedProfile,"""{"Detectors":{"detectors":{"Corsair Lighting Node Pro":"true"}}}"""),"non-Boolean portable detector refused");
+        Throws<InvalidDataException>(()=>DetectorProfile.Build(packagedProfile,"""{"Detectors":{"detectors":{"Corsair Lighting Node Pro":true,"Corsair Lighting Node Pro":false}}}"""),"duplicate portable detector refused");
         Check(new Rgb(255,127,0).Scale(0)==new Rgb(0,0,0)&&new Rgb(255,127,0).Scale(100)==new Rgb(255,127,0),"brightness endpoints and off");Console.WriteLine($"{tests-failures}/{tests} checks passed; {failures} failures.");Environment.ExitCode=failures==0?0:1;
     }
 }
