@@ -1,0 +1,14 @@
+# Build products and application runtime data
+**/bin/
+**/obj/
+app/
+standalone/
+backend/
+backend-config/
+*.exe
+*.dll
+*.pdb
+*.zip
+*.log
+*.tmp
+.vs/
